@@ -419,8 +419,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "scnet-plus-agent2api"
-version = "0.1.0"
+name = "scnet-agent2api"
+version = "0.1.1"
 dependencies = [
  "aes",
  "agent2api-wasm-sdk",

@@ -1,8 +1,8 @@
-# SCNet Plus for Agent2API
+# SCNet Agent2API Provider
 
 国家超算互联网（SCNet）的 Agent2API 原生 WASM 提供商插件。支持 Web Cookie、短信验证码、API Key 三种登录方式，提供模型目录、分模型免费额度、每日签到与会话自动续期。
 
-> 这是独立社区插件，不代表 SCNet / 曙光官方，也不代表 Agent2API 官方。当前版本 `verified: false`，真实账号全链路验收仍在进行中。
+> 这是独立社区插件，不代表 SCNet / 曙光官方，也不代表 Agent2API 官方。当前版本 `verified: true`：已使用真实 SCNet 账号 Cookie 完成 Web Cookie 登录、API Key 登录、模型目录、免费额度、签到状态与流式对话验证；短信验证码登录仍需真实手机号验收。
 
 ## 功能
 
@@ -30,10 +30,10 @@
 在 Agent2API 中打开 **插件 → 更多操作 → 从 GitHub 仓库安装沙箱插件**，输入：
 
 ```text
-BandieraRosa/scnet-plus-agent2api
+BandieraRosa/scnet-agent2api
 ```
 
-或下载 Release 中的 `scnet-plus-agent2api-0.1.0-wasm32-unknown-unknown.zip`，通过 **从文件安装** 导入。
+或下载 Release 中的 `scnet-agent2api-0.1.1-wasm32-unknown-unknown.zip`，通过 **从文件安装** 导入。
 
 ### 从源码构建
 
@@ -44,11 +44,11 @@ rustup target add wasm32-unknown-unknown
 ./build.sh
 ```
 
-产物位于 `dist/scnet-plus-agent2api-0.1.0-wasm32-unknown-unknown.zip`。
+产物位于 `dist/scnet-agent2api-0.1.1-wasm32-unknown-unknown.zip`。
 
 ## 使用
 
-1. 安装插件后，在 **添加账号 → SCNet Plus** 选择登录方式。
+1. 安装插件后，在 **添加账号 → SCNet** 选择登录方式。
 2. Web Cookie 登录：浏览器登录 `https://www.scnet.cn`，按 F12 → Network 复制任意请求的完整 Cookie（或其中的 `Token` 值）粘贴。
 3. 登录后到 **模型测试** 验证模型目录与对话；到账号/额度页查看免费额度。
 4. 如需从旧的 `magpie-scnet-plus` 脚本插件迁移：先停用旧脚本插件，再安装本插件并重新添加账号；provider id 仍为 `scnet`，DSH 路由可保留。
@@ -68,8 +68,8 @@ rustup target add wasm32-unknown-unknown
 
 ## 发布
 
-- 包 ID：`scnet-plus-agent2api`
+- 包 ID：`scnet-agent2api`
 - Provider ID：`scnet`
-- 版本：`0.1.0`
-- Release 资产：`scnet-plus-agent2api-0.1.0-wasm32-unknown-unknown.zip`
+- 版本：`0.1.1`
+- Release 资产：`scnet-agent2api-0.1.1-wasm32-unknown-unknown.zip`
 - GitHub Topic：`agent2api-plugin`
