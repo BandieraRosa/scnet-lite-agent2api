@@ -1,0 +1,22 @@
+{
+  "id": "scnet-plus-agent2api",
+  "name": "SCNet Plus",
+  "description": "接入国家超算互联网（SCNet）免费模型：Web Cookie / 短信 / API Key 三种登录，支持模型目录、分模型免费额度、每日签到与会话续期。",
+  "version": "0.1.0",
+  "protocol": 1,
+  "license": "AGPL-3.0-only",
+  "provider_category": "agent",
+  "providers": [
+    {
+      "id": "scnet",
+      "label": "SCNet Plus",
+      "order": 50,
+      "default_enabled": true
+    }
+  ],
+  "entry": {
+    "wasm32-unknown-unknown": "scnet.wasm"
+  },
+  "icons": "assets",
+  "homepage": "https://github.com/BandieraRosa/scnet-plus-agent2api"
+}
