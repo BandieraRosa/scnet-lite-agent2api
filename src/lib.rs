@@ -74,7 +74,7 @@ fn fallback_models() -> Vec<Value> {
 fn metadata() -> Value {
     json!({
         "id": PROVIDER,
-        "label": "SCNet",
+        "label": "SCNet Lite",
         "order": 50,
         "capabilities": {
             "chat": true, "stateful": false, "refresh": true, "model_refresh": true,

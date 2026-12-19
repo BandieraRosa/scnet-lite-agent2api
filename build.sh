@@ -6,7 +6,7 @@ cargo build --release --target wasm32-unknown-unknown
 
 VERSION="$(node -p "require('./pack.json').version")"
 PKG_DIR="dist/pkg"
-ZIP_NAME="scnet-agent2api-${VERSION}-wasm32-unknown-unknown.zip"
+ZIP_NAME="scnet-lite-agent2api-${VERSION}-wasm32-unknown-unknown.zip"
 
 mkdir -p dist
 cp target/wasm32-unknown-unknown/release/scnet.wasm dist/scnet.wasm
