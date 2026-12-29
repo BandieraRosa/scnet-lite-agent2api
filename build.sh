@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-cargo build --release --target wasm32-unknown-unknown
+cargo build --locked --release --target wasm32-unknown-unknown
 
 VERSION="$(node -p "require('./pack.json').version")"
 PKG_DIR="dist/pkg"
@@ -19,4 +19,5 @@ cp LICENSE THIRD_PARTY_NOTICES.md "$PKG_DIR/"
 cp licenses/* "$PKG_DIR/licenses/"
 rm -f "dist/$ZIP_NAME"
 (cd "$PKG_DIR" && zip -qr "../$ZIP_NAME" .)
+(cd dist && sha256sum "$ZIP_NAME" > "${ZIP_NAME}.sha256")
 echo "built dist/$ZIP_NAME"

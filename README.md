@@ -33,7 +33,7 @@
 BandieraRosa/scnet-lite-agent2api
 ```
 
-或下载 Release 中的 `scnet-lite-agent2api-0.1.3-wasm32-unknown-unknown.zip`，通过 **从文件安装** 导入。
+或下载 Release 中的 `scnet-lite-agent2api-0.1.4-wasm32-unknown-unknown.zip`，通过 **从文件安装** 导入。
 
 ### 从源码构建
 
@@ -44,7 +44,7 @@ rustup target add wasm32-unknown-unknown
 ./build.sh
 ```
 
-产物位于 `dist/scnet-lite-agent2api-0.1.3-wasm32-unknown-unknown.zip`。
+产物位于 `dist/scnet-lite-agent2api-0.1.4-wasm32-unknown-unknown.zip`。
 
 ## 使用
 
@@ -70,6 +70,6 @@ rustup target add wasm32-unknown-unknown
 
 - 包 ID：`scnet-lite-agent2api`
 - Provider ID：`scnet`
-- 版本：`0.1.3`
-- Release 资产：`scnet-lite-agent2api-0.1.3-wasm32-unknown-unknown.zip`
+- 版本：`0.1.4`
+- Release 资产：`scnet-lite-agent2api-0.1.4-wasm32-unknown-unknown.zip`
 - GitHub Topic：`agent2api-plugin`

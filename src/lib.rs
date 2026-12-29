@@ -28,7 +28,9 @@ const SEND_SMS: &str = "/ac/api/auth/sendDesktopClientPhoneCode.action";
 const LOGIN_SMS: &str = "/ac/api/auth/loginDesktopClientByPhoneCode.action";
 const LOGIN_TOKEN: &str = "/ac/api/auth/loginDesktopClientByToken.action";
 const USER_INFO: &str = "/acx/user/users/current-user-info";
-const GROUPS: &str = "/acx/user/customer/group/curuser-group-names";
+const GROUPS: &str = "/acx/user/customer/group/curuser-group-list";
+const GROUPS_LEGACY: &str = "/acx/user/customer/group/curuser-group-names";
+const ACCOUNT_INIT: &str = "/acx/user/accounts/account-init";
 const CLUSTER: &str = "/acx/user/users/cluster-user-detail";
 const KEY_ACTIVITY: &str = "/acx/llm/api-key/createActivityApiKey";
 const KEY_QUERY: &str = "/acx/llm/api-key/query";
@@ -44,7 +46,7 @@ const COUPON_STATUS: &str = "/acx/market/coupon/redeem-status";
 /// 桌面端设备活动券的 AES-128-ECB 固定密钥（crypto-js Utf8.parse）。
 const COUPON_AES_KEY: &[u8; 16] = b"1234567890abcdef";
 /// 桌面端 package.json / scnetBuild.version（请求头 version 字段同源）。
-const CLIENT_VERSION: &str = "4.3.0";
+const CLIENT_VERSION: &str = "4.5.0";
 
 /// 桌面端内置的登录密码 RSA 公钥（SPKI DER，512-bit，PKCS#1 v1.5 填充）。
 const RSA_SPKI: &str = "MFwwDQYJKoZIhvcNAQEBBQADSwAwSAJBALaXEnbjI6fjy+t9W9AiO/KS0q+b/OZFS+7ykinLbiriUx9P8BcuuHnVbXNiZp5jW70eVGBtX4DhGUPzJa1YT/8CAwEAAQ==";
@@ -78,6 +80,7 @@ fn metadata() -> Value {
         "order": 50,
         "capabilities": {
             "chat": true, "stateful": false, "refresh": true, "model_refresh": true,
+            "refresh_uses_account": true,
             "usage": true, "checkin": true, "claims": false, "web_login": true
         },
         "checkin": { "daily": true, "modes": ["checkin"],
@@ -327,7 +330,9 @@ impl rand_core::RngCore for HostRng {
 impl rand_core::CryptoRng for HostRng {}
 
 // 纯 wasm 无系统熵源：把 getrandom 接宿主 random.bytes（rsa/rand_core 内部也会走这里）
+#[cfg(target_arch = "wasm32")]
 getrandom::register_custom_getrandom!(host_getrandom);
+#[cfg(target_arch = "wasm32")]
 fn host_getrandom(dest: &mut [u8]) -> std::result::Result<(), getrandom::Error> {
     rand_core::RngCore::try_fill_bytes(&mut HostRng, dest).map_err(|_| getrandom::Error::UNEXPECTED)
 }
@@ -357,6 +362,55 @@ fn new_secret(kind: &str) -> Value {
         "refreshedAt": sdk::now() })
 }
 
+fn group_is_leader(g: &Value) -> bool {
+    g["isGroupLeader"].as_str() == Some("Leader") || g["groupRole"].as_str() == Some("Leader")
+}
+
+fn group_is_member(g: &Value) -> bool {
+    g["isGroupLeader"].as_str() == Some("Member")
+        || (g["isGroupLeader"].is_null() && g["groupRole"].as_str() == Some("Member"))
+}
+
+fn group_join_ms(g: &Value) -> Option<f64> {
+    let raw = ["joinTime", "joinGroupTime", "joinedAt"].iter()
+        .find_map(|k| g.get(*k).filter(|v| !v.is_null()))?;
+    let s = match raw {
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    };
+    if (s.len() == 10 || s.len() == 13) && s.bytes().all(|c| c.is_ascii_digit()) {
+        let value: f64 = s.parse().ok()?;
+        return Some(if s.len() == 10 { value * 1000.0 } else { value });
+    }
+    parse_iso_ms(&s).map(|ms| ms as f64)
+}
+
+fn pick_group(list: &[Value]) -> Option<&Value> {
+    if let Some(leader) = list.iter().find(|g| group_is_leader(g)) {
+        return Some(leader);
+    }
+    let members: Vec<&Value> = list.iter().filter(|g| group_is_member(g)).collect();
+    if members.len() < 2 {
+        return members.first().copied().or_else(|| list.first());
+    }
+    let times: Vec<Option<f64>> = members.iter().map(|g| group_join_ms(g)).collect();
+    if times.iter().all(Option::is_some) {
+        let mut best_idx = 0usize;
+        let mut best_time = times[0].unwrap_or(f64::MAX);
+        for (i, t) in times.iter().enumerate().skip(1) {
+            if let Some(ts) = t {
+                if *ts < best_time {
+                    best_idx = i;
+                    best_time = *ts;
+                }
+            }
+        }
+        return Some(members[best_idx]);
+    }
+    members.first().copied()
+}
+
 /// 登录后按桌面端流程补齐：用户信息 → 团队账户 → 模型服务开通 → Activity KEY。
 fn enrich_session(secret: &mut Value) -> Result<()> {
     let info = mgmt(secret, "GET", &format!("{USER_INFO}?includeToken=true&refresh=true"), None)?;
@@ -367,11 +421,25 @@ fn enrich_session(secret: &mut Value) -> Result<()> {
         .or_else(|| info["id"].as_i64().map(|v| v.to_string())).unwrap_or_default());
     secret["user_name"] = json!(text(&info, &["userName", "username", "name"]));
 
-    let groups = mgmt(secret, "GET", GROUPS, None).unwrap_or(Value::Null);
-    let leader = groups.as_array().and_then(|list| list.iter()
-        .find(|g| g["groupRole"].as_str() == Some("Leader") || g["isGroupLeader"].as_str() == Some("Leader")));
-    let mut account_id = leader.and_then(|g| g["accountId"].as_str()).unwrap_or("").to_string();
-    let mut group_id = leader.and_then(|g| g["groupId"].as_str()).unwrap_or("").to_string();
+    // 4.4.1 起团队账户列表改走 curuser-group-list（分页参数 start/limit）；
+    // 空列表时按官方流程先 account-init 再重拉，旧端点仅作兜底。
+    let mut groups = mgmt(secret, "GET", &format!("{GROUPS}?start=0&limit=9999"), None)
+        .unwrap_or(Value::Null);
+    let mut group_list = groups.as_array().cloned().unwrap_or_default();
+    if group_list.is_empty() {
+        let _ = mgmt(secret, "POST", ACCOUNT_INIT, None);
+        groups = mgmt(secret, "GET", &format!("{GROUPS}?start=0&limit=9999"), None)
+            .unwrap_or(Value::Null);
+        group_list = groups.as_array().cloned().unwrap_or_default();
+    }
+    if group_list.is_empty() {
+        let legacy = mgmt(secret, "GET", GROUPS_LEGACY, None).unwrap_or(Value::Null);
+        group_list = legacy.as_array().cloned().unwrap_or_default();
+    }
+    let chosen = pick_group(&group_list);
+    // accountStatus=Disable 只代表现金/预付费账户未开通，不代表账号被封禁，不在此拦截。
+    let mut account_id = chosen.and_then(|g| g["accountId"].as_str()).unwrap_or("").to_string();
+    let mut group_id = chosen.and_then(|g| g["groupId"].as_str()).unwrap_or("").to_string();
     if account_id.is_empty() {
         let cluster = mgmt(secret, "GET", CLUSTER, None).unwrap_or(Value::Null);
         if let Some(first) = cluster.as_array().and_then(|l| l.first()) {
@@ -390,9 +458,11 @@ fn enrich_session(secret: &mut Value) -> Result<()> {
         }
     }
 
-    // 免费额度 KEY：优先 Activity Key；API010010 时走团队 key 查询/创建（与桌面端一致）。
+    // 免费额度 KEY：优先 Activity Key（4.4.1 起请求体按客户端传 accountId）；
+    // API010010 时走团队 key 查询/创建（与桌面端一致）。
     let mut key = String::new();
-    match mgmt(secret, "POST", KEY_ACTIVITY, Some(&json!({}))) {
+    let key_body = if account_id.is_empty() { json!({}) } else { json!({ "accountId": account_id }) };
+    match mgmt(secret, "POST", KEY_ACTIVITY, Some(&key_body)) {
         Ok(data) => key = pick_key(&data),
         Err(e) if e.message.contains("API010010") => {}
         Err(e) => return Err(e),
@@ -440,8 +510,14 @@ fn pick_key(data: &Value) -> String {
 }
 
 /// 上游数值字段可能是字符串（"101405464"），统一解析。
+fn num_opt(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .filter(|n| n.is_finite())
+}
+
 fn num(v: &Value) -> f64 {
-    v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).unwrap_or(0.0)
+    num_opt(v).unwrap_or(0.0)
 }
 
 fn view(secret: &Value) -> Value {
@@ -1211,21 +1287,57 @@ fn models_refresh() -> Result<Value> {
     Ok(sdk::catalog::refreshed(models))
 }
 
-fn usage_query() -> Result<Value> {
-    let mut secret = sdk::account()?["secret"].clone();
-    if secret["login_kind"].as_str() == Some("key") || secret["access_token"].as_str().unwrap_or("").is_empty() {
-        return Ok(json!({ "provider": PROVIDER, "plan": "免费额度", "windows": [],
-            "note": "KEY 登录无管理面会话；额度请在超算互联网控制台查看" }));
+fn parse_statistics_page(data: &Value) -> (Vec<Value>, Option<f64>, bool, u64) {
+    let has_records = data["records"].is_array();
+    let records = data["records"].as_array().cloned()
+        .or_else(|| data["list"].as_array().cloned())
+        .unwrap_or_default();
+    let official_total = data.get("totalBalance").and_then(num_opt).filter(|v| *v >= 0.0);
+    let pages = if has_records {
+        data["pages"].as_u64()
+            .or_else(|| data["pages"].as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            .unwrap_or(1)
+            .clamp(1, 50)
+    } else {
+        1
+    };
+    (records, official_total, has_records, pages)
+}
+
+/// 拉取全部额度记录：4.4.1 起统计接口返回 `records` + 分页（`pages`/`total`），
+/// 旧响应 `list` 仍兼容；同时返回官方合计 `totalBalance`（字符串/数字均解析）。
+fn statistics_records(secret: &mut Value, account_id: &str) -> Result<(Vec<Value>, Option<f64>)> {
+    let size = 100u64;
+    let first = mgmt(
+        secret,
+        "POST",
+        STATISTICS,
+        Some(&json!({ "accountId": account_id, "page": 1, "size": size })),
+    )?;
+    let (mut records, official_total, has_records, pages) = parse_statistics_page(&first);
+    if has_records {
+        for page in 2..=pages {
+            let data = mgmt(
+                secret,
+                "POST",
+                STATISTICS,
+                Some(&json!({ "accountId": account_id, "page": page, "size": size })),
+            )?;
+            let more = data["records"].as_array().cloned().unwrap_or_default();
+            if more.is_empty() {
+                break;
+            }
+            records.extend(more);
+        }
     }
-    let account_id = secret["account_id"].as_str().unwrap_or("").to_string();
-    if account_id.is_empty() {
-        return Ok(json!({ "provider": PROVIDER, "windows": [] }));
-    }
-    let data = mgmt(&mut secret, "POST", STATISTICS, Some(&json!({ "accountId": account_id })))?;
+    Ok((records, official_total))
+}
+
+fn build_usage_response(records: &[Value], official_total: Option<f64>, now_ms: i64) -> Value {
     // 同一模型的多个套餐自动叠加：剩余与总量都求和。
     // 有效套餐（未停用、未过期）一律建窗口，剩余为 0 也保留 —— 面板才能显示「该模型 0 额度」，
     // 限制器也才有分模型数据可判；过期的套餐由 plan_enabled 剔除。不输出总额窗口。
-    let plans = merge_plans(data["list"].as_array().map(Vec::as_slice).unwrap_or_default());
+    let plans = merge_plans_at(records, now_ms);
     let mut windows: Vec<Value> = Vec::new();
     let mut sources: Vec<Value> = Vec::new();
     let mut total_left = 0.0f64;
@@ -1263,10 +1375,23 @@ fn usage_query() -> Result<Value> {
     // 宿主「账号主额度·全部模型」只认顶层标量 totalLeft/available：
     // 各窗口都带 window/group/remainingPercent，锚不到唯一标量，必须显式给合计，
     // 否则「剩余额度 < 阈值」的条件永远判不出真假，账号不会被限制器跳过。
-    // 4.3.0 起上游直接给官方合计 totalBalance，优先采用；缺失时退回各模型剩余求和。
-    let official_total = data["totalBalance"].as_f64().filter(|v| v.is_finite() && *v >= 0.0);
+    // 4.3.0 起上游直接给官方合计 totalBalance（4.4.1 实测为字符串数值），优先采用；缺失时退回各模型剩余求和。
     usage["totalLeft"] = json!(official_total.unwrap_or(total_left));
-    Ok(usage)
+    usage
+}
+
+fn usage_query() -> Result<Value> {
+    let mut secret = sdk::account()?["secret"].clone();
+    if secret["login_kind"].as_str() == Some("key") || secret["access_token"].as_str().unwrap_or("").is_empty() {
+        return Ok(json!({ "provider": PROVIDER, "plan": "免费额度", "windows": [],
+            "note": "KEY 登录无管理面会话；额度请在超算互联网控制台查看" }));
+    }
+    let account_id = secret["account_id"].as_str().unwrap_or("").to_string();
+    if account_id.is_empty() {
+        return Ok(json!({ "provider": PROVIDER, "windows": [] }));
+    }
+    let (records, official_total) = statistics_records(&mut secret, &account_id)?;
+    Ok(build_usage_response(&records, official_total, sdk::now()))
 }
 
 // ---------------------------------------------------------------- 错误分类
@@ -1331,7 +1456,7 @@ fn plan_amounts(r: &Value) -> (f64, f64) {
 
 /// 套餐是否有效：`status=disable` 一律剔除；其余（enable / 空）再看到期时间，过期的剔除。
 /// 注意：有效但剩余为 0 的套餐要保留 —— 面板与限制器都要能看到「这个模型没额度了」。
-fn plan_enabled(r: &Value) -> bool {
+fn plan_enabled_at(r: &Value, now_ms: i64) -> bool {
     let status = match &r["status"] {
         Value::String(s) => s.to_ascii_lowercase(),
         Value::Number(n) => n.to_string(),
@@ -1342,8 +1467,12 @@ fn plan_enabled(r: &Value) -> bool {
     }
     match plan_expiry(r) {
         0 => true,
-        at => at > sdk::now(),
+        at => at > now_ms,
     }
+}
+
+fn plan_enabled(r: &Value) -> bool {
+    plan_enabled_at(r, sdk::now())
 }
 
 /// 套餐到期时间（ms）：兼容 `expireTime` / `endTime` / `validEndTime`。
@@ -1431,11 +1560,11 @@ fn parse_iso_ms(s: &str) -> Option<i64> {
 }
 
 /// 把上游「套餐×模型」条目叠加成「模型」条目：同模型多套餐剩余/总量各自求和。
-fn merge_plans(list: &[Value]) -> Vec<QuotaPlan> {
+fn merge_plans_at(list: &[Value], now_ms: i64) -> Vec<QuotaPlan> {
     let mut acc: Vec<QuotaPlan> = Vec::new();
     for r in list {
         let model = r["resourceId"].as_str().unwrap_or("").trim();
-        if model.is_empty() || !plan_enabled(r) {
+        if model.is_empty() || !plan_enabled_at(r, now_ms) {
             continue;
         }
         let (balance, limit) = plan_amounts(r);
@@ -1454,6 +1583,10 @@ fn merge_plans(list: &[Value]) -> Vec<QuotaPlan> {
         }
     }
     acc
+}
+
+fn merge_plans(list: &[Value]) -> Vec<QuotaPlan> {
+    merge_plans_at(list, sdk::now())
 }
 
 /// 读额度清单：优先账号作用域缓存（宿主 TTL 60s），未命中再打管理面统计接口。
@@ -1490,8 +1623,8 @@ fn quota_plans() -> Option<Vec<QuotaPlan>> {
     if account_id.is_empty() {
         return None;
     }
-    let data = mgmt(&mut secret, "POST", STATISTICS, Some(&json!({ "accountId": account_id }))).ok()?;
-    let acc = merge_plans(data["list"].as_array().map(Vec::as_slice).unwrap_or_default());
+    let (records, _) = statistics_records(&mut secret, &account_id).ok()?;
+    let acc = merge_plans(&records);
     let value = json!({
         "plans": acc.iter()
             .map(|p| json!({ "model": p.model, "balance": p.balance, "limit": p.limit, "plans": p.plans, "expiresAt": p.expires_at }))
@@ -1898,5 +2031,148 @@ fn handle(method: &str, mut params: Value) -> Result<Value> {
         "reasoning_patch" => Ok(json!({ "action": "skip", "reason": "保留 SCNet 上游的思考参数与历史思考块" })),
         "images.capabilities" => Ok(json!({ "generation": false, "editing": false })),
         _ => Err(Error::unsupported()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_statistics_page_handles_paginated_records_and_string_total() {
+        let data = json!({
+            "records": [
+                { "resourceId": "SCNet-Max", "balance": "100", "purchaseCount": "200" }
+            ],
+            "pages": "3",
+            "totalBalance": "303673893"
+        });
+        let (records, official_total, has_records, pages) = parse_statistics_page(&data);
+        assert!(has_records);
+        assert_eq!(records.len(), 1);
+        assert_eq!(pages, 3);
+        assert_eq!(official_total, Some(303_673_893.0));
+
+        let numeric_pages = json!({
+            "records": [],
+            "pages": 3,
+            "totalBalance": 0
+        });
+        let (records, official_total, has_records, pages) = parse_statistics_page(&numeric_pages);
+        assert!(has_records);
+        assert!(records.is_empty());
+        assert_eq!(pages, 3);
+        assert_eq!(official_total, Some(0.0));
+    }
+
+    #[test]
+    fn parse_statistics_page_handles_legacy_list_and_clamps_bounds() {
+        let legacy = json!({
+            "list": [
+                { "resourceId": "GLM-5.3-Flash", "balance": 1000, "purchaseCount": 2000 }
+            ],
+            "totalBalance": 12345.0
+        });
+        let (records, official_total, has_records, pages) = parse_statistics_page(&legacy);
+        assert!(!has_records);
+        assert_eq!(records.len(), 1);
+        assert_eq!(pages, 1);
+        assert_eq!(official_total, Some(12_345.0));
+
+        let clamped_high = json!({ "records": [], "pages": 999, "totalBalance": "-10" });
+        let (_, official_total, has_records, pages) = parse_statistics_page(&clamped_high);
+        assert!(has_records);
+        assert_eq!(pages, 50);
+        assert_eq!(official_total, None);
+
+        let clamped_low = json!({ "records": [], "pages": 0, "totalBalance": "not-a-number" });
+        let (_, official_total, has_records, pages) = parse_statistics_page(&clamped_low);
+        assert!(has_records);
+        assert_eq!(pages, 1);
+        assert_eq!(official_total, None);
+    }
+
+    #[test]
+    fn build_usage_response_stacks_filters_and_resolves_total_left() {
+        let now_ms = parse_iso_ms("2026-12-29T12:00:00+08:00").unwrap();
+        let records = vec![
+            json!({
+                "resourceId": "SCNet-Max",
+                "balance": "1000",
+                "purchaseCount": "2000",
+                "status": "enable",
+                "expireTime": "2027-01-05T23:59:59"
+            }),
+            json!({
+                "resourceId": "SCNet-Max",
+                "balance": 500,
+                "purchaseCount": 1000,
+                "status": "enable",
+                "expireTime": "2027-01-10T23:59:59"
+            }),
+            json!({
+                "resourceId": "DeepSeek-V4.1-Flash",
+                "balance": "0",
+                "purchaseCount": "5000",
+                "status": "enable",
+                "expireTime": "2027-01-13T23:59:59"
+            }),
+            json!({
+                "resourceId": "Disabled-Model",
+                "balance": "999",
+                "purchaseCount": "999",
+                "status": "disable",
+                "expireTime": "2027-02-01T23:59:59"
+            }),
+            json!({
+                "resourceId": "Expired-Model",
+                "balance": "888",
+                "purchaseCount": "888",
+                "status": "enable",
+                "expireTime": "2026-12-28T23:59:59"
+            }),
+        ];
+
+        let with_official = build_usage_response(&records, num_opt(&json!("1500")), now_ms);
+        assert_eq!(with_official["totalLeft"], json!(1500.0));
+        let sources = with_official["quotaSources"].as_array().unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0]["id"], json!("SCNet-Max"));
+        assert_eq!(sources[0]["label"], json!("SCNet-Max（2 个套餐叠加）"));
+        assert_eq!(sources[0]["remaining"], json!(1500.0));
+        assert_eq!(sources[0]["total"], json!(3000.0));
+        assert_eq!(sources[0]["expiresAt"], json!(parse_iso_ms("2027-01-10T23:59:59").unwrap()));
+        assert_eq!(sources[1]["id"], json!("DeepSeek-V4.1-Flash"));
+        assert_eq!(sources[1]["remaining"], json!(0.0));
+        assert_eq!(sources[1]["total"], json!(5000.0));
+
+        let fallback_total = build_usage_response(&records, None, now_ms);
+        assert_eq!(fallback_total["totalLeft"], json!(1500.0));
+        assert_eq!(fallback_total["windows"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn pick_group_prefers_leader_earliest_member_and_allows_disabled_account() {
+        let with_leader = vec![
+            json!({ "groupId": "m1", "accountId": "am1", "isGroupLeader": "Member", "joinTime": "2026-01-01T00:00:00" }),
+            json!({ "groupId": "l1", "accountId": "al1", "isGroupLeader": "Leader", "accountStatus": "Disable" }),
+        ];
+        let picked = pick_group(&with_leader).unwrap();
+        assert_eq!(picked["groupId"], json!("l1"));
+        assert_eq!(picked["accountId"], json!("al1"));
+
+        let members_only = vec![
+            json!({ "groupId": "m-late", "accountId": "a2", "isGroupLeader": "Member", "joinTime": "2026-05-01T00:00:00" }),
+            json!({ "groupId": "m-early", "accountId": "a1", "isGroupLeader": "Member", "joinTime": "2026-02-01T00:00:00", "accountStatus": "Disable" }),
+        ];
+        let picked_member = pick_group(&members_only).unwrap();
+        assert_eq!(picked_member["groupId"], json!("m-early"));
+        assert_eq!(picked_member["accountId"], json!("a1"));
+    }
+
+    #[test]
+    fn metadata_declares_refresh_uses_account() {
+        let meta = metadata();
+        assert_eq!(meta["capabilities"]["refresh_uses_account"], json!(true));
     }
 }
