@@ -104,21 +104,45 @@ impl Output {
     }
 }
 
-fn relay_json(v: Value) -> Result<()> {
-    if v.get("error").is_some_and(|e| !e.is_null()) { return Err(http_error(502, &v)); }
+fn relay_json_chunks(v: &Value) -> Result<(Value, Value)> {
+    if v.get("error").is_some_and(|e| !e.is_null()) {
+        return Err(http_error(502, v));
+    }
     let choice = &v["choices"][0];
     let message = &choice["message"];
-    sdk::stream_head(200)?;
     let base = json!({ "id": v["id"].as_str().unwrap_or("chatcmpl-scnet"),
         "object": "chat.completion.chunk", "created": v["created"], "model": v["model"] });
+    let mut delta = json!({ "role": "assistant" });
+    if let Some(content) = message["content"].as_str() {
+        delta["content"] = json!(content);
+    } else if !message["tool_calls"].is_array() {
+        delta["content"] = json!("");
+    }
+    if let Some(reasoning) = message["reasoning_content"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| message["reasoning"].as_str().filter(|s| !s.is_empty()))
+    {
+        delta["reasoning_content"] = json!(reasoning);
+    }
+    if let Some(tool_calls) = message["tool_calls"].as_array().filter(|a| !a.is_empty()) {
+        delta["tool_calls"] = json!(tool_calls);
+    }
     let mut first = base.clone();
-    first["choices"] = json!([{ "index": 0,
-        "delta": { "role": "assistant", "content": message["content"].as_str().unwrap_or("") },
-        "finish_reason": null }]);
-    sdk::stream_event(&first)?;
+    first["choices"] = json!([{ "index": 0, "delta": delta, "finish_reason": null }]);
     let mut last = base;
     last["choices"] = json!([{ "index": 0, "delta": {},
         "finish_reason": choice["finish_reason"].as_str().unwrap_or("stop") }]);
+    if let Some(usage) = v.get("usage").filter(|u| !u.is_null()) {
+        last["usage"] = usage.clone();
+    }
+    Ok((first, last))
+}
+
+fn relay_json(v: Value) -> Result<()> {
+    let (first, last) = relay_json_chunks(&v)?;
+    sdk::stream_head(200)?;
+    sdk::stream_event(&first)?;
     sdk::stream_event(&last)?;
     sdk::stream_bytes(b"data: [DONE]\n\n")?;
     Ok(())
@@ -220,5 +244,36 @@ pub(crate) fn conversation(params: &mut Value) -> Result<()> {
             if output.started && !output.done { let _ = output.fail(&error); }
             Err(error)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relay_json_chunks;
+    use agent2api_wasm_sdk::json;
+
+    #[test]
+    fn relay_json_chunks_preserves_reasoning_tool_calls_and_usage() {
+        let resp = json!({
+            "id": "chatcmpl-1",
+            "created": 123,
+            "model": "SCNet-Max",
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "reasoning": "thinking step",
+                    "tool_calls": [{ "id": "tc1", "type": "function", "function": { "name": "ping", "arguments": "{}" } }]
+                }
+            }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+        });
+        let (first, last) = relay_json_chunks(&resp).unwrap();
+        assert_eq!(first["choices"][0]["delta"]["reasoning_content"], "thinking step");
+        assert_eq!(first["choices"][0]["delta"]["tool_calls"][0]["id"], "tc1");
+        assert!(first["choices"][0]["delta"].get("content").is_none());
+        assert_eq!(last["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(last["usage"]["total_tokens"], 15);
     }
 }
