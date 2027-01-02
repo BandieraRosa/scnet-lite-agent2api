@@ -98,6 +98,10 @@ impl Output {
         self.emit(format!("data: {raw}\n\n").as_bytes(), useful)
     }
 
+    fn can_synthesize_done(&self) -> bool {
+        self.finish && !self.done
+    }
+
     fn fail(&self, error: &Error) -> Result<()> {
         if self.started { sdk::stream_event(&error_event(error))?; }
         Ok(())
@@ -148,6 +152,12 @@ fn relay_json(v: Value) -> Result<()> {
     Ok(())
 }
 
+fn parse_error_body(headers: &Value, raw: Vec<u8>) -> Value {
+    let bytes = decode_bytes(headers, raw.clone()).unwrap_or(raw);
+    serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
 pub(crate) fn conversation(params: &mut Value) -> Result<()> {
     let account_before = sdk::account()?;
     let cached_key = account_before["secret"]["api_key"].as_str().unwrap_or("").to_string();
@@ -180,9 +190,9 @@ pub(crate) fn conversation(params: &mut Value) -> Result<()> {
         .map_err(|e| redact(e, &protected))?;
     if !(200..300).contains(&response.status) {
         let status = response.status;
-        let bytes = response.bytes(1024 * 1024).unwrap_or_default();
-        let v: Value = serde_json::from_slice(&bytes)
-            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        let headers = response.headers.clone();
+        let raw_bytes = response.bytes(1024 * 1024).unwrap_or_default();
+        let v = parse_error_body(&headers, raw_bytes);
         if status == 402 {
             let model = body["model"].as_str().unwrap_or("").to_string();
             return Err(redact(quota_hint_error(&model, &v), &protected));
@@ -213,6 +223,11 @@ pub(crate) fn conversation(params: &mut Value) -> Result<()> {
                 match body.pull(&mut chunk_out) {
                     Ok(0) => {
                         if output.done { return Ok(()); }
+                        if output.can_synthesize_done() {
+                            output.emit(b"data: [DONE]\n\n", true)?;
+                            output.done = true;
+                            return Ok(());
+                        }
                         return Err(Error::http(502, "SCNet 上游流提前中断，没有完整结束标记")
                             .with_code("scnet_stream_incomplete"));
                     }
@@ -249,8 +264,10 @@ pub(crate) fn conversation(params: &mut Value) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::relay_json_chunks;
+    use super::{parse_error_body, relay_json_chunks, Output};
     use agent2api_wasm_sdk::json;
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
 
     #[test]
     fn relay_json_chunks_preserves_reasoning_tool_calls_and_usage() {
@@ -275,5 +292,34 @@ mod tests {
         assert!(first["choices"][0]["delta"].get("content").is_none());
         assert_eq!(last["choices"][0]["finish_reason"], "tool_calls");
         assert_eq!(last["usage"]["total_tokens"], 15);
+    }
+
+    #[test]
+    fn parse_error_body_decodes_gzip_for_403_quota_classification() {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(br#"{"error":{"message":"insufficient quota"}}"#).unwrap();
+        let gz = enc.finish().unwrap();
+        let v = parse_error_body(&json!({ "Content-Encoding": "gzip" }), gz);
+        assert_eq!(crate::errors::classify(403, &v)["kind"], "quota_limited");
+    }
+
+    #[test]
+    fn parse_error_body_falls_back_on_corrupt_gzip_and_plain_text() {
+        let corrupt = vec![0x1f, 0x8b, 0x08, 0x00, 0xff];
+        let v_corrupt = parse_error_body(&json!({ "content-encoding": "gzip" }), corrupt);
+        assert!(v_corrupt.is_string());
+
+        let v_plain = parse_error_body(&json!({}), b"quota exceeded".to_vec());
+        assert_eq!(v_plain, json!("quota exceeded"));
+    }
+
+    #[test]
+    fn output_can_synthesize_done_requires_finish_without_done() {
+        let mut output = Output::default();
+        assert!(!output.can_synthesize_done());
+        output.finish = true;
+        assert!(output.can_synthesize_done());
+        output.done = true;
+        assert!(!output.can_synthesize_done());
     }
 }
